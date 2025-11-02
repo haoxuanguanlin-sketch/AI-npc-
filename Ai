@@ -1,0 +1,232 @@
+-- SERVICES
+local PathfindingService = game:GetService("PathfindingService")
+
+-- NPC SETUP
+local NPC = script.Parent
+local humanoid = NPC:WaitForChild("Humanoid")
+local npcHRP = NPC:WaitForChild("HumanoidRootPart")
+npcHRP:SetNetworkOwner(nil) -- Server controls NPC movement and physics
+
+-- ANIMATIONS
+local WalkAnim = humanoid.Animator:LoadAnimation(script.WalkAnim)
+local RunAnim = humanoid.Animator:LoadAnimation(script.RunAnim)
+local IdleAnim = humanoid.Animator:LoadAnimation(script.IdleAnim)
+local AttackAnim = humanoid.Animator:LoadAnimation(script.AttackAnim)
+local animPlay = false -- Prevents animation overlap
+
+-- PATHFINDING SETTINGS
+local pathParams = {
+	AgentHeight = 5,
+	AgentRadius = 3,
+	AgentCanJump = true,
+}
+
+-- RAYCAST CONFIG (used for line of sight)
+local raycastParams = RaycastParams.new()
+raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+raycastParams.FilterDescendantsInstances = {NPC}
+
+-- NPC STATS
+local Range = 40 -- Player detection range
+local Damage = 25 -- Attack damage
+local db = false -- Debounce to prevent attack spam
+local Stamina = 100 -- Used to limit NPC chasing
+local isResting = false -- True when stamina is empty
+local state = "" -- Current NPC state (Idle, Patrolling, Chasing, etc.)
+
+-- Checks if the NPC has a direct line of sight to the player
+local function CanSeeTarget(target)
+	if not target:FindFirstChild("HumanoidRootPart") then return false end
+	local origin = npcHRP.Position
+	local direction = (target.HumanoidRootPart.Position - npcHRP.Position)
+	local ray = workspace:Raycast(origin, direction, raycastParams)
+	if ray and ray.Instance then
+		return ray.Instance:IsDescendantOf(target) -- Return true if ray hits player
+	end
+	return false
+end
+
+-- Handles state transitions (mainly for debugging)
+local function State(newstate)
+	if state ~= newstate then
+		print("State:", newstate)
+		state = newstate
+	end
+end
+
+-- Finds the closest visible player within range
+local function FindTarget()
+	local players = game.Players:GetPlayers()
+	local nearestPlayer = nil
+	local maxDistance = Range
+	for _, player in ipairs(players) do
+		local char = player.Character
+		if char and char:FindFirstChild("HumanoidRootPart") then
+			local distance = (npcHRP.Position - char.HumanoidRootPart.Position).Magnitude
+			if distance < maxDistance and CanSeeTarget(char) then
+				maxDistance = distance
+				nearestPlayer = char -- Found closer target
+			end
+		end
+	end
+	return nearestPlayer
+end
+
+-- Reduces stamina over time to simulate fatigue
+local function DecreaseStamina(amount)
+	Stamina = math.max(0, Stamina - amount)
+	if Stamina <= 0 and not isResting then
+		isResting = true
+		humanoid.WalkSpeed = 8 -- NPC slows down when tired
+	end
+end
+
+-- Gradually restores stamina when resting
+local function RegenerateStamina()
+	while true do
+		task.wait(1)
+		if isResting then
+			Stamina += 10
+			if Stamina >= 100 then
+				Stamina = 100
+				isResting = false
+				humanoid.WalkSpeed = 20 -- Restore full speed
+			end
+		end
+	end
+end
+
+-- Handles attacking behavior
+local function Attack(target)
+	if not target or not target:FindFirstChild("Humanoid") then return end
+	local distance = (npcHRP.Position - target.HumanoidRootPart.Position).Magnitude
+
+	-- Move closer if too far away
+	if distance > 5 then
+		humanoid:MoveTo(target.HumanoidRootPart.Position)
+		DecreaseStamina(2)
+	else
+		-- Attack if close enough and not on cooldown
+		if not db and target.Humanoid.Health > 0 then
+			db = true
+			if NPC:FindFirstChild("Head") and NPC.Head:FindFirstChild("Attack") then
+				NPC.Head.Attack:Play() -- Attack sound
+			end
+			AttackAnim:Play()
+			target.Humanoid:TakeDamage(Damage)
+			DecreaseStamina(10)
+			task.wait(0.5)
+			db = false
+		end
+	end
+end
+
+
+-- NPC RESPAWN SYSTEM
+local RS = game:GetService("ReplicatedStorage")
+local SpawnPoint = workspace:WaitForChild("NPCspawn")
+local NPCTemplate = RS:WaitForChild("Rig")
+
+humanoid.Died:Connect(function()
+	task.wait(3)
+	local CloneNPC = NPCTemplate:Clone()
+	CloneNPC.Parent = workspace
+	CloneNPC:SetPrimaryPartCFrame(SpawnPoint.CFrame)
+end)
+
+-- Creates a navigable path to a destination
+local function GetPath(destination)
+	local path = PathfindingService:CreatePath(pathParams)
+	path:ComputeAsync(npcHRP.Position, destination.Position)
+	return path
+end
+
+-- Main movement logic for patrolling and chasing
+local function WalkTo(destination)
+	local path = GetPath(destination)
+	if path.Status == Enum.PathStatus.Success then
+		for _, waypoint in pairs(path:GetWaypoints()) do
+			-- Make NPC jump if needed
+			if waypoint.Action == Enum.PathWaypointAction.Jump then
+				humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+				DecreaseStamina(5)
+			end
+
+			local target = FindTarget()
+
+			-- Stop all animations before switching
+			WalkAnim:Stop()
+			RunAnim:Stop()
+			IdleAnim:Stop()
+
+			-- Chase target
+			if target and target.Humanoid.Health > 0 then
+				if not isResting then
+					State("Chasing")
+					RunAnim:Play()
+					humanoid.WalkSpeed = 20
+					Attack(target)
+					DecreaseStamina(5)
+				else
+					State("Chasing (Tired)")
+					WalkAnim:Play()
+					humanoid.WalkSpeed = 8
+					Attack(target)
+				end
+				break
+			else
+				-- Patrol mode
+				if isResting then
+					State("Idle")
+					WalkAnim:Play()
+					humanoid:MoveTo(waypoint.Position)
+					humanoid.MoveToFinished:Wait(3)
+				else
+					State("Patrolling")
+					RunAnim:Play()
+					humanoid:MoveTo(waypoint.Position)
+					humanoid.MoveToFinished:Wait(3)
+					DecreaseStamina(5)
+				end
+			end
+		end
+	end
+end
+
+-- Plays idle animation randomly between patrols
+local function Idle()
+	if not animPlay then
+		animPlay = true
+		WalkAnim:Stop()
+		RunAnim:Stop()
+		IdleAnim:Play()
+		humanoid:MoveTo(npcHRP.Position)
+		State("Idle")
+		task.wait(math.random(1, 3))
+		animPlay = false
+	end
+end
+
+-- Moves between random waypoints in workspace
+local function Patrol()
+	local waypoints = workspace.Waypoints:GetChildren()
+	if #waypoints == 0 then return end
+	local randomNum = math.random(1, #waypoints)
+	WalkTo(waypoints[randomNum])
+end
+
+-- Starts stamina regeneration on a separate thread
+task.spawn(RegenerateStamina)
+
+-- Main loop: patrol if no target, chase if target is found
+while task.wait(0.5) do
+	local target = FindTarget()
+	if target then
+		WalkTo(target.HumanoidRootPart)
+	else
+		if math.random(1, 10) == 1 then
+			Idle()
+		end
+		Patrol()
+	end
+end
